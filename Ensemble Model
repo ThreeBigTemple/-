@@ -1,0 +1,407 @@
+import pandas as pd
+import numpy as np
+import lightgbm as lgb
+import xgboost as xgb
+from sklearn.model_selection import KFold
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import mean_absolute_percentage_error
+import json
+from scipy.spatial import cKDTree
+import warnings
+import os
+import gc
+import optuna
+import torch # GPU検知用
+
+warnings.filterwarnings('ignore')
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+# -----------------------------------
+# 0. GPUチェック & パラメータ設定関数
+# -----------------------------------
+def get_base_params():
+    # LightGBMパラメータ (CPU推奨)
+    # ColabでのLGBM GPUビルドは複雑なため、安定・高速なCPU版を使用
+    lgbm_params = {
+        'objective': 'mape',
+        'metric': 'mape',
+        'boosting_type': 'gbdt',
+        'learning_rate': 0.05,
+        'num_leaves': 64,
+        'feature_fraction': 0.8,
+        'bagging_fraction': 0.7,
+        'bagging_freq': 1,
+        'verbosity': -1,
+        'n_jobs': -1,
+        'seed': 42
+    }
+    
+    # XGBoostパラメータ (GPUがあればGPUモードに切り替え)
+    xgb_params = {
+        'objective': 'reg:absoluteerror',
+        'eval_metric': 'mape',
+        'learning_rate': 0.05,
+        'max_depth': 8,
+        'subsample': 0.7,
+        'colsample_bytree': 0.8,
+        'random_state': 42
+    }
+
+    if torch.cuda.is_available():
+        print(f"🚀 GPU Detected: {torch.cuda.get_device_name(0)}")
+        print(">> XGBoost will run in GPU mode.")
+        xgb_params.update({
+            'tree_method': 'hist', # GPU使用時の推奨設定
+            'device': 'cuda',      # CUDAデバイスを使用
+            'n_jobs': -1
+        })
+    else:
+        print("💻 GPU Not Detected. Using CPU mode.")
+        xgb_params.update({
+            'tree_method': 'hist', # CPUでもhistは高速
+            'n_jobs': -1
+        })
+
+    return lgbm_params, xgb_params
+
+# -----------------------------------
+# 1. 設定クラス
+# -----------------------------------
+class Config:
+    seed = 42
+    n_folds = 5
+    target_col = 'money_room'
+    id_col = 'id'
+    
+    # Optuna設定
+    n_trials = 20
+    # 330MB級データに対応するため、探索時はデータをサンプリング
+    optuna_sample_size = 100000 
+    
+    # パラメータ取得
+    lgbm_params, xgb_params = get_base_params()
+    
+    # DART用パラメータ (LGBMベース)
+    lgbm_dart_params = lgbm_params.copy()
+    lgbm_dart_params.update({
+        'boosting_type': 'dart',
+        'learning_rate': 0.1,
+        'seed': 2023
+    })
+
+# -----------------------------------
+# 2. データ読み込み
+# -----------------------------------
+print("Loading Main Data...")
+if os.path.exists('train.csv') and os.path.exists('test.csv'):
+    train = pd.read_csv('train.csv')
+    test = pd.read_csv('test.csv', dtype={'id': str}) 
+else:
+    raise FileNotFoundError("train.csv または test.csv が見つかりません。")
+
+# -----------------------------------
+# 3. GISデータ統合ロジック
+# -----------------------------------
+def load_geojson_points(path, value_col=None):
+    if not os.path.exists(path):
+        return None, None
+
+    with open(path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    
+    points = []
+    values = []
+    
+    for feature in data['features']:
+        geom = feature['geometry']
+        if geom['type'] == 'Point':
+            coords = geom['coordinates']
+            points.append([coords[0], coords[1]])
+            val = 0
+            if value_col:
+                props = feature['properties']
+                v = props.get(value_col)
+                if v:
+                    try: val = float(v)
+                    except: val = 0
+            values.append(val)
+    return np.array(points), np.array(values)
+
+def merge_gis_data(train_df, test_df):
+    print("Processing GIS Data...")
+    land_points = []
+    land_prices = []
+    
+    p1, v1 = load_geojson_points('L01-22.geojson', value_col='L01_006')
+    if p1 is not None and len(p1) > 0:
+        land_points.append(p1)
+        land_prices.append(v1)
+        
+    p2, v2 = load_geojson_points('L02-22.geojson', value_col='L02_006')
+    if p2 is not None and len(p2) > 0:
+        land_points.append(p2)
+        land_prices.append(v2)
+    
+    if land_points:
+        all_land_points = np.vstack(land_points)
+        all_land_prices = np.concatenate(land_prices)
+        tree = cKDTree(all_land_points)
+        
+        for df in [train_df, test_df]:
+            lon = df['lon'].fillna(df['lon'].mean()).values
+            lat = df['lat'].fillna(df['lat'].mean()).values
+            coords = np.column_stack([lon, lat])
+            dists, idxs = tree.query(coords, k=1)
+            
+            df['nearest_land_price'] = all_land_prices[idxs]
+            df['dist_to_land_price'] = dists
+            area = pd.to_numeric(df['land_area_all'], errors='coerce').fillna(0)
+            df['estimated_land_value'] = area * df['nearest_land_price']
+            df['nearest_land_price_log'] = np.log1p(df['nearest_land_price'])
+            
+        del all_land_points, all_land_prices, tree, land_points, land_prices
+        gc.collect()
+
+    p_rail, _ = load_geojson_points('N02-23_Station.geojson')
+    if p_rail is not None and len(p_rail) > 0:
+        tree_rail = cKDTree(p_rail)
+        for df in [train_df, test_df]:
+            lon = df['lon'].fillna(df['lon'].mean()).values
+            lat = df['lat'].fillna(df['lat'].mean()).values
+            coords = np.column_stack([lon, lat])
+            dists, _ = tree_rail.query(coords, k=1)
+            df['dist_to_station_gis'] = dists * 111000 
+        
+        del p_rail, tree_rail
+        gc.collect()
+
+    return train_df, test_df
+
+train, test = merge_gis_data(train, test)
+
+# -----------------------------------
+# 4. 特徴量エンジニアリング
+# -----------------------------------
+def feature_engineering(df):
+    df = df.copy()
+    df['target_ym'] = pd.to_numeric(df['target_ym'], errors='coerce').fillna(202001).astype(int)
+    mean_year_built = pd.to_numeric(df['year_built'], errors='coerce').median()
+    df['year_built'] = pd.to_numeric(df['year_built'], errors='coerce').fillna(mean_year_built)
+    
+    df['age_months'] = (
+        (df['target_ym'] // 100 - df['year_built'] // 100) * 12 + 
+        (df['target_ym'] % 100 - df['year_built'] % 100)
+    )
+    
+    cols_to_num = ['total_floor_area', 'land_area_all', 'walk_distance1', 'building_area']
+    for c in cols_to_num:
+        df[c] = pd.to_numeric(df[c], errors='coerce').fillna(0)
+        
+    if 'statuses' in df.columns:
+        df['status_count'] = df['statuses'].fillna('').str.count('/') + 1
+        df.loc[df['statuses'].isna(), 'status_count'] = 0
+        
+    return df
+
+print("Preprocessing...")
+train['is_train'] = 1
+test['is_train'] = 0
+test[Config.target_col] = np.nan
+
+full_df = pd.concat([train, test], axis=0, ignore_index=True)
+full_df = feature_engineering(full_df)
+
+# Label Encoding
+cat_cols = [c for c in full_df.columns if full_df[c].dtype == 'object']
+for col in cat_cols:
+    if col == Config.id_col: continue
+    le = LabelEncoder()
+    full_df[col] = full_df[col].astype(str).fillna('MISSING')
+    full_df[col] = le.fit_transform(full_df[col])
+
+train_df = full_df[full_df['is_train'] == 1].reset_index(drop=True)
+test_df = full_df[full_df['is_train'] == 0].reset_index(drop=True)
+
+del full_df, train, test
+gc.collect()
+
+features = [c for c in train_df.columns if c not in ['is_train', Config.target_col, Config.id_col]]
+X = train_df[features]
+y = train_df[Config.target_col]
+X_test = test_df[features]
+
+# -----------------------------------
+# 5. Optunaによるパラメータ探索 (サンプリング高速化版)
+# -----------------------------------
+
+# サンプリング
+if len(X) > Config.optuna_sample_size:
+    print(f"Sampling {Config.optuna_sample_size} rows for Optuna optimization...")
+    sample_indices = np.random.choice(len(X), Config.optuna_sample_size, replace=False)
+    X_opt = X.iloc[sample_indices].copy()
+    y_opt = y.iloc[sample_indices].copy()
+else:
+    X_opt = X
+    y_opt = y
+
+kf_opt = KFold(n_splits=3, shuffle=True, random_state=Config.seed)
+
+def objective_lgb(trial):
+    # ベースパラメータをコピー
+    params = Config.lgbm_params.copy()
+    
+    # 探索対象パラメータで上書き
+    params.update({
+        'learning_rate': trial.suggest_float('learning_rate', 0.05, 0.3),
+        'num_leaves': trial.suggest_int('num_leaves', 32, 256),
+        'max_depth': trial.suggest_int('max_depth', 5, 12),
+        'min_child_samples': trial.suggest_int('min_child_samples', 20, 100),
+        'feature_fraction': trial.suggest_float('feature_fraction', 0.5, 1.0),
+        'bagging_fraction': trial.suggest_float('bagging_fraction', 0.5, 1.0),
+        'bagging_freq': trial.suggest_int('bagging_freq', 1, 5),
+        'lambda_l1': trial.suggest_float('lambda_l1', 1e-8, 1.0, log=True),
+        'lambda_l2': trial.suggest_float('lambda_l2', 1e-8, 1.0, log=True)
+    })
+    
+    scores = []
+    for fold, (tr_idx, val_idx) in enumerate(kf_opt.split(X_opt, y_opt)):
+        if fold > 0: break # 1Foldのみ評価
+        
+        X_tr, X_val = X_opt.iloc[tr_idx], X_opt.iloc[val_idx]
+        y_tr, y_val = y_opt.iloc[tr_idx], y_opt.iloc[val_idx]
+        
+        lgb_train = lgb.Dataset(X_tr, y_tr)
+        lgb_eval = lgb.Dataset(X_val, y_val, reference=lgb_train)
+        
+        model = lgb.train(
+            params, lgb_train, num_boost_round=500,
+            valid_sets=[lgb_train, lgb_eval],
+            callbacks=[lgb.early_stopping(30, verbose=False), lgb.log_evaluation(0)]
+        )
+        pred = model.predict(X_val, num_iteration=model.best_iteration)
+        pred = np.maximum(pred, 0)
+        scores.append(mean_absolute_percentage_error(y_val, pred))
+    
+    return np.mean(scores)
+
+def objective_xgb(trial):
+    # ベースパラメータ(GPU設定含む)をコピー
+    params = Config.xgb_params.copy()
+    
+    # 探索対象パラメータで上書き
+    params.update({
+        'learning_rate': trial.suggest_float('learning_rate', 0.05, 0.3),
+        'max_depth': trial.suggest_int('max_depth', 4, 10),
+        'min_child_weight': trial.suggest_int('min_child_weight', 1, 10),
+        'subsample': trial.suggest_float('subsample', 0.6, 1.0),
+        'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
+        'reg_alpha': trial.suggest_float('reg_alpha', 1e-8, 1.0, log=True),
+        'reg_lambda': trial.suggest_float('reg_lambda', 1e-8, 1.0, log=True)
+    })
+    
+    scores = []
+    for fold, (tr_idx, val_idx) in enumerate(kf_opt.split(X_opt, y_opt)):
+        if fold > 0: break # 1Foldのみ評価
+        
+        X_tr, X_val = X_opt.iloc[tr_idx], X_opt.iloc[val_idx]
+        y_tr, y_val = y_opt.iloc[tr_idx], y_opt.iloc[val_idx]
+        
+        model = xgb.XGBRegressor(**params, n_estimators=500, early_stopping_rounds=30)
+        model.fit(X_tr, y_tr, eval_set=[(X_val, y_val)], verbose=False)
+        pred = model.predict(X_val)
+        pred = np.maximum(pred, 0)
+        scores.append(mean_absolute_percentage_error(y_val, pred))
+        
+    return np.mean(scores)
+
+print("Optimizing LightGBM (Sampled Data)...")
+study_lgb = optuna.create_study(direction='minimize')
+study_lgb.optimize(objective_lgb, n_trials=Config.n_trials)
+print(f"Best LGBM params found.")
+
+print("Optimizing XGBoost (Sampled Data)...")
+study_xgb = optuna.create_study(direction='minimize')
+study_xgb.optimize(objective_xgb, n_trials=Config.n_trials)
+print(f"Best XGB params found.")
+
+# ベストパラメータのマージ
+best_lgb_params = Config.lgbm_params.copy()
+best_lgb_params.update(study_lgb.best_params)
+
+best_lgb_dart_params = Config.lgbm_dart_params.copy()
+best_lgb_dart_params.update(study_lgb.best_params)
+# DART特有の設定を再適用（探索パラメータで上書きされないように）
+best_lgb_dart_params.update({'boosting_type': 'dart', 'learning_rate': 0.1}) 
+
+best_xgb_params = Config.xgb_params.copy()
+best_xgb_params.update(study_xgb.best_params)
+
+del X_opt, y_opt
+gc.collect()
+
+# -----------------------------------
+# 6. 本番学習 (Full Data Ensemble)
+# -----------------------------------
+print("Starting Full Ensemble Training...")
+
+kf = KFold(n_splits=Config.n_folds, shuffle=True, random_state=Config.seed)
+
+# 結果格納用配列
+oof_ensemble = np.zeros(len(train_df))
+test_ensemble = np.zeros(len(test_df))
+
+for fold, (train_idx, val_idx) in enumerate(kf.split(X, y)):
+    print(f"\n--- Fold {fold+1}/{Config.n_folds} ---")
+    X_train, y_train = X.iloc[train_idx], y.iloc[train_idx]
+    X_val, y_val = X.iloc[val_idx], y.iloc[val_idx]
+    
+    # 1. LGBM (GBDT)
+    lgb_train = lgb.Dataset(X_train, y_train)
+    lgb_val = lgb.Dataset(X_val, y_val, reference=lgb_train)
+    m_lgb = lgb.train(
+        best_lgb_params, lgb_train, num_boost_round=10000,
+        valid_sets=[lgb_train, lgb_val],
+        callbacks=[lgb.early_stopping(100, verbose=False), lgb.log_evaluation(0)]
+    )
+    p_lgb = m_lgb.predict(X_val, num_iteration=m_lgb.best_iteration)
+    t_lgb = m_lgb.predict(X_test, num_iteration=m_lgb.best_iteration)
+    
+    # 2. LGBM (DART)
+    m_dart = lgb.train(
+        best_lgb_dart_params, lgb_train, num_boost_round=2000, 
+        valid_sets=[lgb_train, lgb_val],
+        callbacks=[lgb.early_stopping(100, verbose=False), lgb.log_evaluation(0)]
+    )
+    p_dart = m_dart.predict(X_val, num_iteration=m_dart.best_iteration)
+    t_dart = m_dart.predict(X_test, num_iteration=m_dart.best_iteration)
+    
+    # 3. XGBoost
+    m_xgb = xgb.XGBRegressor(**best_xgb_params, n_estimators=10000, early_stopping_rounds=100)
+    m_xgb.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+    p_xgb = m_xgb.predict(X_val)
+    t_xgb = m_xgb.predict(X_test)
+    
+    # アンサンブル (LGBM:0.5, DART:0.2, XGB:0.3)
+    oof_fold = (np.maximum(p_lgb,0)*0.5 + np.maximum(p_dart,0)*0.2 + np.maximum(p_xgb,0)*0.3)
+    test_fold = (np.maximum(t_lgb,0)*0.5 + np.maximum(t_dart,0)*0.2 + np.maximum(t_xgb,0)*0.3)
+    
+    oof_ensemble[val_idx] = oof_fold
+    test_ensemble += test_fold / Config.n_folds
+    
+    score = mean_absolute_percentage_error(y_val, oof_fold)
+    print(f"Fold Ensemble MAPE: {score:.4f}")
+    
+    del X_train, y_train, X_val, y_val, lgb_train, lgb_val, m_lgb, m_dart, m_xgb
+    gc.collect()
+
+print("\n--- Final Score ---")
+print(f"Overall CV MAPE: {mean_absolute_percentage_error(y, oof_ensemble):.4f}")
+
+# -----------------------------------
+# 7. 提出
+# -----------------------------------
+submission = pd.DataFrame()
+submission['id'] = test_df['id']
+submission['target'] = test_ensemble.astype(int)
+submission.to_csv('submission_colab_optuna.csv', header=False, index=False)
+print("submission_colab_optuna.csv saved!")
